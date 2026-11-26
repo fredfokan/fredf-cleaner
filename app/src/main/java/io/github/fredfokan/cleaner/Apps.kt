@@ -39,7 +39,7 @@ data class Perm(val name: String, val granted: Boolean) {
 
 data class Storage(val total: Long, val free: Long)
 
-enum class Filter(val label: String) { USER("USER"), SYSTEM("SYSTÈME"), REMOVED("RETIRÉES") }
+enum class Filter(val label: String) { USER("USER"), SYSTEM("SYSTÈME"), BLOAT("BLOAT"), REMOVED("RETIRÉES") }
 
 enum class Sort(val label: String) { SIZE("TAILLE"), IDLE("INACTIVES"), NAME("NOM"), RECENT("RÉCENTES") }
 
@@ -147,8 +147,10 @@ object Apps {
         when (filter) {
             Filter.USER -> it.installed && !it.system
             Filter.SYSTEM -> it.installed && it.system
+            Filter.BLOAT -> it.installed && it.pkg in BloatList.map
             Filter.REMOVED -> !it.installed
-        } && (query.isBlank() || it.label.contains(query, true) || it.pkg.contains(query, true))
+        } && (query.isBlank() || it.label.contains(query, true) || it.pkg.contains(query, true) ||
+            BloatList.map[it.pkg]?.desc?.contains(query, true) == true)
     }
 }
 

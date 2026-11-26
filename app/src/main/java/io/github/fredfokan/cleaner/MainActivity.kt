@@ -22,6 +22,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -163,6 +165,8 @@ fun App(tick: State<Int>) {
     var selected by remember { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf<Confirm?>(null) }
     val log = remember { mutableStateListOf<CmdResult>() }
+    val picked = remember { mutableStateListOf<String>() }
+    var busy by remember { mutableStateOf<String?>(null) }
 
     fun reload() = scope.launch {
         loading = true
@@ -181,16 +185,33 @@ fun App(tick: State<Int>) {
         reload()
     }
 
+    /** Lance une commande par paquet, l'une après l'autre, puis un seul rechargement. */
+    fun batch(verb: String, cmd: (String) -> String) = scope.launch {
+        val todo = picked.toList().filter { !isProtected(it) }
+        var ok = 0
+        todo.forEachIndexed { i, p ->
+            busy = "$verb ${i + 1}/${todo.size} · $p"
+            val r = Shell.run(cmd(Shell.safe(p)))
+            log.add(0, r); if (r.ok) ok++
+        }
+        while (log.size > 30) log.removeAt(log.lastIndex)
+        busy = null
+        picked.clear()
+        Toast.makeText(ctx, "$verb : $ok/${todo.size} OK", Toast.LENGTH_LONG).show()
+        reload()
+    }
+
     fun grantUsage() {
         if (shz == Shz.ONLINE) exec("appops set ${ctx.packageName} GET_USAGE_STATS allow")
         else runCatching { ctx.startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }
     }
 
     val current = selected?.let { p -> apps.firstOrNull { it.pkg == p } }
-    BackHandler(enabled = confirm != null || current != null || searching) {
+    BackHandler(enabled = confirm != null || current != null || searching || picked.isNotEmpty()) {
         when {
             confirm != null -> confirm = null
             current != null -> selected = null
+            picked.isNotEmpty() -> picked.clear()
             else -> { searching = false; query = "" }
         }
     }
@@ -215,7 +236,7 @@ fun App(tick: State<Int>) {
             } else {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                     Filter.entries.forEach { f ->
-                        Tab(f.label, filter == f, Modifier.weight(1f)) { filter = f }
+                        Tab(f.label, filter == f, Modifier.weight(1f)) { filter = f; picked.clear() }
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -232,10 +253,24 @@ fun App(tick: State<Int>) {
                     "// ${shown.size} ${if (shown.size > 1) "PAQUETS" else "PAQUET"} · ${bytes(shown.sumOf { it.totalBytes })}",
                     style = neon(Cyan, 12), modifier = Modifier.padding(vertical = 4.dp),
                 )
+                if (filter == Filter.BLOAT) Text(
+                    "> appui long pour sélectionner · retrait restaurable depuis RETIRÉES",
+                    style = neon(Dim, 11, glow = 0f), modifier = Modifier.padding(bottom = 4.dp),
+                )
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     if (loading && apps.isEmpty()) Text("> scanning /data/app…", style = neon(Green, 14), modifier = Modifier.align(Alignment.Center))
-                    else AppList(shown, filter, sort) { selected = it.pkg }
+                    else AppList(
+                        shown, filter, sort, picked,
+                        open = { if (picked.isNotEmpty()) toggle(picked, it.pkg) else selected = it.pkg },
+                        pick = { toggle(picked, it.pkg) },
+                    )
                 }
+                busy?.let { Text("> $it", style = neon(Green, 12, glow = 8f), maxLines = 1, modifier = Modifier.padding(top = 6.dp)) }
+                if (picked.isNotEmpty() && busy == null) BatchBar(
+                    picked, shown, filter, shz == Shz.ONLINE,
+                    selectAll = { shown.forEach { if (it.pkg !in picked && !isProtected(it.pkg)) picked.add(it.pkg) } },
+                    run = { title, text, verb, cmd -> confirm = Confirm(title, text) { batch(verb, cmd) } },
+                )
             }
         }
         Scanlines()
@@ -356,17 +391,21 @@ private fun AppIcon(pkg: String, size: Int = 40) {
 }
 
 @Composable
-private fun AppList(list: List<AppEntry>, filter: Filter, sort: Sort, open: (AppEntry) -> Unit) {
+private fun AppList(
+    list: List<AppEntry>, filter: Filter, sort: Sort, picked: List<String>,
+    open: (AppEntry) -> Unit, pick: (AppEntry) -> Unit,
+) {
     val state = rememberLazyListState()
     LaunchedEffect(filter, sort) { state.scrollToItem(0) }
     LazyColumn(Modifier.fillMaxSize(), state = state, contentPadding = PaddingValues(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        items(list, key = { it.pkg }) { AppRow(it) { open(it) } }
+        items(list, key = { it.pkg }) { AppRow(it, it.pkg in picked, picked.isNotEmpty(), { pick(it) }) { open(it) } }
         if (list.isEmpty()) item { Text("> aucun paquet", style = neon(Dim, 14), modifier = Modifier.padding(24.dp)) }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AppRow(a: AppEntry, onClick: () -> Unit) {
+private fun AppRow(a: AppEntry, checked: Boolean, picking: Boolean, onLong: () -> Unit, onClick: () -> Unit) {
     val idleDays = if (a.lastUsed > 0) (System.currentTimeMillis() - a.lastUsed) / 86_400_000L else -1
     val bar = when {
         !a.installed -> Dim
@@ -375,15 +414,23 @@ private fun AppRow(a: AppEntry, onClick: () -> Unit) {
         else -> Cyan
     }
     Row(
-        Modifier.fillMaxWidth().background(bar.copy(alpha = 0.05f)).clickable(onClick = onClick),
+        Modifier.fillMaxWidth().background(if (checked) Green.copy(alpha = 0.12f) else bar.copy(alpha = 0.05f))
+            .then(if (checked) Modifier.border(1.dp, Green) else Modifier)
+            .combinedClickable(onLongClick = if (isProtected(a.pkg)) null else onLong, onClick = onClick),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.width(3.dp).height(58.dp).background(bar))
+        Box(Modifier.width(3.dp).height(58.dp).background(if (checked) Green else bar))
         Spacer(Modifier.width(10.dp))
+        if (picking) Text(if (checked) "[✓]" else if (isProtected(a.pkg)) "[⊘]" else "[ ]",
+            style = neon(if (checked) Green else Dim, 13, FontWeight.Bold, glow = 8f), modifier = Modifier.padding(end = 8.dp))
         Box(Modifier.alpha(if (a.launchable) 1f else 0.4f)) { AppIcon(a.pkg) }
         Column(Modifier.weight(1f).padding(horizontal = 10.dp, vertical = 8.dp)) {
             Text(a.label, style = neon(Ink, 15, glow = 0f), maxLines = 1)
-            Text(a.pkg, style = neon(Dim, 11, glow = 0f), maxLines = 1)
+            val bloat = BloatList.map[a.pkg]
+            if (bloat != null) Text(
+                "${bloat.risk.label} · ${bloat.desc}",
+                style = neon(if (bloat.risk == Risk.SAFE) Green else Yellow, 11, glow = 4f), maxLines = 2,
+            ) else Text(a.pkg, style = neon(Dim, 11, glow = 0f), maxLines = 1)
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (a.installed) Text(bytes(a.totalBytes), style = neon(Yellow, 11, glow = 6f))
                 Text(ago(a.lastUsed), style = neon(if (idleDays in 0..30) Green else Magenta, 11, glow = 6f))
@@ -391,6 +438,51 @@ private fun AppRow(a: AppEntry, onClick: () -> Unit) {
             }
         }
         Text("▸", style = neon(bar, 18), modifier = Modifier.padding(end = 12.dp))
+    }
+}
+
+private fun toggle(list: MutableList<String>, pkg: String) {
+    if (pkg in list) list.remove(pkg) else if (!isProtected(pkg)) list.add(pkg)
+}
+
+/** Barre d'actions groupées, visible dès qu'au moins une appli est sélectionnée. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun BatchBar(
+    picked: MutableList<String>, shown: List<AppEntry>, filter: Filter, shell: Boolean,
+    selectAll: () -> Unit, run: (String, String, String, (String) -> String) -> Unit,
+) {
+    val n = picked.size
+    val size = shown.filter { it.pkg in picked }.sumOf { it.totalBytes }
+    Column(
+        Modifier.fillMaxWidth().padding(top = 8.dp).clip(SmallCut).background(Color(0xFF0B1A10)).border(1.5.dp, Green, SmallCut).padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text("// $n SÉLECTIONNÉE${if (n > 1) "S" else ""} · ${bytes(size)}", style = neon(Green, 12, FontWeight.Bold, glow = 8f))
+        if (!shell) Text("> Shizuku requis pour les actions groupées", style = neon(Magenta, 11, glow = 6f))
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            NeonButton("[ TOUT ]", Cyan, onClick = selectAll)
+            NeonButton("[ ✕ ]", Dim) { picked.clear() }
+            if (filter == Filter.REMOVED) {
+                NeonButton("[ RESTAURER ]", Green, enabled = shell) {
+                    run("RESTAURER $n APPLI(S) ?", "Elles reviennent dans leur version d'usine.", "RESTAURER") { "cmd package install-existing $it" }
+                }
+            } else {
+                NeonButton("[ STOP ]", Yellow, enabled = shell) {
+                    run("FORCER L'ARRÊT ($n) ?", "Les applis sélectionnées seront arrêtées.", "STOP") { "am force-stop $it" }
+                }
+                NeonButton("[ DÉSACTIVER ]", Magenta, enabled = shell) {
+                    run("DÉSACTIVER $n APPLI(S) ?", "Elles disparaissent et ne tournent plus. Réversible avec ACTIVER.", "DÉSACTIVER") { "pm disable-user --user 0 $it" }
+                }
+                NeonButton("[ RETIRER ]", Magenta, enabled = shell) {
+                    run(
+                        "RETIRER $n APPLI(S) ?",
+                        "Désinstallées pour ton profil (pm uninstall --user 0) : données effacées, appli restaurable depuis l'onglet RETIRÉES si elle était préinstallée.",
+                        "RETIRER",
+                    ) { "pm uninstall --user 0 $it" }
+                }
+            }
+        }
     }
 }
 
